@@ -1,35 +1,66 @@
 import chatService from '../services/chatService.js';
 
+// Writes the graph's events to the browser as Server-Sent Events:
+//   data: {"token":"..."}       a piece of the reply
+//   data: {"approval":{...}}    the graph paused and needs Approve / Reject
+//   data: {"done":true}         finished (or paused)
+//   data: {"error":"..."}       something failed
+async function pipeSSE(res, events) {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+  try {
+    for await (const event of events) {
+      if (event.type === 'token') res.write(`data: ${JSON.stringify({ token: event.text })}\n\n`);
+      if (event.type === 'approval') res.write(`data: ${JSON.stringify({ approval: event.approval })}\n\n`);
+    }
+    res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+  } catch (error) {
+    console.log(error);
+    // headers were already sent by flushHeaders(), so we can't set a 500 status now;
+    // report the error as an SSE event instead (userMessage = an error that's safe to show)
+    res.write(`data: ${JSON.stringify({ error: error.userMessage ?? 'Failed to stream chat messages' })}\n\n`);
+  } finally {
+    res.end(); // close the response so the browser's reader gets done = true
+  }
+}
+
 export const chatController = {
   async getChat(req, res) {
     try {
       const { message, threadId } = req.body;
-      // Logic to retrieve chat messages for the user
       const messages = await chatService.generateResponse(message, threadId);
       res.status(200).json(messages);
     } catch (error) {
       console.log(error);
-      res.status(500).json({ error: 'Failed to retrieve chat messages' });
+      res.status(500).json({ error: error.userMessage ?? 'Failed to retrieve chat messages' });
     }
   },
+
+  // POST /api/chat  { message, threadId }
   async streamChat(req, res) {
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders();
+    const { message, threadId = 'default' } = req.body;
+    await pipeSSE(res, chatService.streamResponse(message, threadId));
+  },
+
+  // POST /api/chat/resume  { threadId, action: "approve" | "reject" }
+  async resumeChat(req, res) {
+    const { threadId, action } = req.body;
+    if (!threadId || !['approve', 'reject'].includes(action)) {
+      return res.status(400).json({ error: 'Send { threadId, action: "approve" | "reject" }' });
+    }
+    await pipeSSE(res, chatService.resumeResponse(threadId, action));
+  },
+
+  // GET /api/chat/pending/:threadId → { approval: {...} | null }
+  // lets the UI show the Approve / Reject card again after a reload
+  async getPending(req, res) {
     try {
-      const { message, threadId = 'default' } = req.body;
-      for await (const token of chatService.streamResponse(message, threadId)) {
-        res.write(`data: ${JSON.stringify({ token })}\n\n`);
-      }
-      res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+      res.json({ approval: await chatService.getPendingApproval(req.params.threadId) });
     } catch (error) {
       console.log(error);
-      // headers were already sent by flushHeaders(), so we can't set a 500 status now;
-      // report the error as an SSE event instead
-      res.write(`data: ${JSON.stringify({ error: 'Failed to stream chat messages' })}\n\n`);
-    } finally {
-      res.end(); // close the response so the browser's reader gets done = true
+      res.status(500).json({ error: 'Failed to read the conversation state' });
     }
-  }
+  },
 }

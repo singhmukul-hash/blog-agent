@@ -1,4 +1,4 @@
-import {ProcessUserMessage,streamUserMessage} from "./llmService.js";
+import { ProcessUserMessage, streamUserMessage, resumeUserMessage, getPendingApproval } from "./llmService.js";
 
 class chatService {
         async generateResponse(userMessage, threadId) {
@@ -8,7 +8,13 @@ class chatService {
         streamResponse(userMessage, threadId) {
             return streamUserMessage(userMessage, threadId);
         }
-
+        // continue a run that paused for approval; action = "approve" | "reject"
+        resumeResponse(threadId, action) {
+            return resumeUserMessage(threadId, action);
+        }
+        async getPendingApproval(threadId) {
+            return await getPendingApproval(threadId);
+        }
 }
 
 

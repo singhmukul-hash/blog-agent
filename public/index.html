@@ -241,6 +241,38 @@
       border: 1px solid var(--error);
     }
 
+    /* human-in-the-loop: "the assistant wants to run a tool" card */
+    .msg.approval {
+      align-self: flex-start;
+      background: transparent;
+      border: 1px solid var(--user);
+      white-space: normal;
+    }
+
+    .msg.approval pre {
+      white-space: pre-wrap;
+      font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .msg.approval .actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .msg.approval .approve {
+      background: var(--user);
+      color: var(--user-text);
+      border-color: var(--user);
+    }
+
+    .msg.note {
+      align-self: center;
+      color: var(--muted);
+      font-size: 13px;
+      padding: 2px 8px;
+    }
+
     .msg code {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 13px;
@@ -385,9 +417,19 @@
        }
        localStorage["threadId"] = the conversation currently open
 
-       The threadId is also sent to the backend, whose checkpointer keeps the LLM's memory.
-       Note: this history survives server restarts, but the backend's MemorySaver does not,
-       so after a restart old chats still display while the bot has forgotten them. */
+       The threadId is also sent to the backend, whose SQLite checkpointer keeps the LLM's memory
+       (and any paused tool-approval request) across server restarts. */
+
+    let streaming = false;          // a reply is streaming: block sending and switching chats
+    let awaitingApproval = false;   // the graph is paused on a tool call: block sending until decided
+
+    function updateInputState() {
+      sendBtn.disabled = streaming || awaitingApproval;
+      input.disabled = awaitingApproval;
+      input.placeholder = awaitingApproval
+        ? "Approve or reject the tool call above first…"
+        : "Type a message… (Enter to send, Shift+Enter for a new line)";
+    }
 
     function loadChats() {
       try { return JSON.parse(localStorage.getItem("chats")) || {}; }
@@ -463,8 +505,10 @@
     }
 
     function openChat(id) {
-      if (sendBtn.disabled) return;                 // don't switch while a reply is streaming
+      if (streaming) return;                        // don't switch while a reply is streaming
       threadId = id;
+      awaitingApproval = false;
+      updateInputState();
       localStorage.setItem("threadId", id);
       const chat = loadChats()[id];
       messagesEl.innerHTML = "";
@@ -477,10 +521,17 @@
       renderHistory();
       sidebar.classList.remove("open");
       input.focus();
+
+      // Was this conversation paused waiting for approval? (state lives on the server, so the
+      // card comes back after a reload or server restart)
+      fetch(`/api/chat/pending/${encodeURIComponent(id)}`)
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => { if (data?.approval && threadId === id) showApproval(data.approval, id); })
+        .catch(() => {});
     }
 
     function startNewChat() {
-      if (sendBtn.disabled) return;
+      if (streaming) return;
       openChat(crypto.randomUUID());
     }
 
@@ -509,7 +560,7 @@
       document.getElementById("empty")?.remove();
       const el = document.createElement("div");
       el.className = "msg " + role;
-      if (role === "bot") el.innerHTML = renderMarkdown(text);
+      if (role === "bot") el.innerHTML = renderMarkdown(text);  // "user", "note", "error": plain text
       else el.textContent = text;
       messagesEl.appendChild(el);
       messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -526,19 +577,69 @@
       return el;
     }
 
+    /* Human-in-the-loop card. Built with textContent only: tool arguments come from the LLM,
+       so they must never be inserted as HTML. */
+    function showApproval(approval, id) {
+      document.getElementById("empty")?.remove();
+      awaitingApproval = true;
+      updateInputState();
+
+      const card = document.createElement("div");
+      card.className = "msg approval";
+      const title = document.createElement("strong");
+      title.textContent = "🔐 The assistant wants to run:";
+      card.append(title);
+      for (const call of approval.calls) {
+        const pre = document.createElement("pre");
+        pre.textContent = `${call.name}(${JSON.stringify(call.args, null, 2)})`;
+        card.append(pre);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "actions";
+      const approveBtn = Object.assign(document.createElement("button"), { type: "button", className: "approve", textContent: "Approve" });
+      const rejectBtn = Object.assign(document.createElement("button"), { type: "button", textContent: "Reject" });
+      actions.append(approveBtn, rejectBtn);
+      card.append(actions);
+
+      const decide = (action) => {
+        const names = approval.calls.map(c => c.name).join(", ");
+        const note = action === "approve" ? `✅ You approved: ${names}` : `🚫 You rejected: ${names}`;
+        actions.replaceWith(Object.assign(document.createElement("small"), { textContent: note }));
+        saveMessage(id, "note", note);
+        awaitingApproval = false;
+        updateInputState();
+        // second request: the paused graph continues from interrupt() with { action }
+        streamReply("/api/chat/resume", { threadId: id, action }, id);
+      };
+      approveBtn.addEventListener("click", () => decide("approve"));
+      rejectBtn.addEventListener("click", () => decide("reject"));
+
+      messagesEl.appendChild(card);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+      approveBtn.focus();
+    }
+
     async function send(text) {
       const id = threadId;                          // the conversation this reply belongs to
       addMessage("user", text);
       saveMessage(id, "user", text);
       showThread();                                 // title updates after the first message
-      sendBtn.disabled = true;
+      await streamReply("/api/chat", { message: text, threadId: id }, id);
+    }
+
+    // POSTs to a streaming endpoint (/api/chat or /api/chat/resume) and renders the SSE reply
+    async function streamReply(url, body, id) {
+      streaming = true;
+      updateInputState();
       const typing = addTyping();
+      let reply = "";
 
       try {
-        const res = await fetch("/api/chat", {
+        const res = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: text, threadId }),
+          body: JSON.stringify(body),
         });
         if (!res.ok) throw new Error(`Request failed (${res.status})`);
 
@@ -546,7 +647,7 @@
         // and can only be read once)
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
-        let buffer = "", reply = "", bubble = null;
+        let buffer = "", bubble = null;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -564,6 +665,11 @@
               bubble.innerHTML = renderMarkdown(reply);
               messagesEl.scrollTop = messagesEl.scrollHeight;
             }
+            if (data.approval) {                    // the graph paused: ask the human
+              typing.remove();
+              if (reply) { saveMessage(id, "bot", reply); reply = ""; }  // text said before the pause
+              if (threadId === id) showApproval(data.approval, id);
+            }
             if (data.error) throw new Error(data.error);
           }
         }
@@ -573,15 +679,16 @@
         typing.remove();
         addMessage("error", "Error: " + err.message);
       } finally {
-        sendBtn.disabled = false;
-        input.focus();
+        streaming = false;
+        updateInputState();
+        if (!awaitingApproval) input.focus();
       }
     }
 
     form.addEventListener("submit", e => {
       e.preventDefault();
       const text = input.value.trim();
-      if (!text || sendBtn.disabled) return;
+      if (!text || streaming || awaitingApproval) return;
       input.value = "";
       autoGrow();
       send(text);
