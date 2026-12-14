@@ -4,3 +4,6 @@ checkpoints.db
 checkpoints.db-*
 rag.db
 rag.db-*
+memory.db
+memory.db-*
+.assurance

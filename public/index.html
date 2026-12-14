@@ -420,6 +420,11 @@
        The threadId is also sent to the backend, whose SQLite checkpointer keeps the LLM's memory
        (and any paused tool-approval request) across server restarts. */
 
+    // Who is talking, for long-term memory. No login yet, so one random id per browser:
+    // every chat in this browser shares it, so facts learned in one chat are known in the next.
+    const userId = localStorage.getItem("userId") || crypto.randomUUID();
+    localStorage.setItem("userId", userId);
+
     let streaming = false;          // a reply is streaming: block sending and switching chats
     let awaitingApproval = false;   // the graph is paused on a tool call: block sending until decided
 
@@ -610,7 +615,7 @@
         awaitingApproval = false;
         updateInputState();
         // second request: the paused graph continues from interrupt() with { action }
-        streamReply("/api/chat/resume", { threadId: id, action }, id);
+        streamReply("/api/chat/resume", { threadId: id, action, userId }, id);
       };
       approveBtn.addEventListener("click", () => decide("approve"));
       rejectBtn.addEventListener("click", () => decide("reject"));
@@ -625,7 +630,7 @@
       addMessage("user", text);
       saveMessage(id, "user", text);
       showThread();                                 // title updates after the first message
-      await streamReply("/api/chat", { message: text, threadId: id }, id);
+      await streamReply("/api/chat", { message: text, threadId: id, userId }, id);
     }
 
     // POSTs to a streaming endpoint (/api/chat or /api/chat/resume) and renders the SSE reply

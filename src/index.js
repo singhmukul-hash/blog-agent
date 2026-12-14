@@ -4,6 +4,13 @@ import router from './routes/index.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// When a Gemini stream breaks partway (rate limit, overload), the Gemini SDK rejects an internal
+// promise that nobody awaits. Node treats unhandled rejections as fatal, so without this one failed
+// request would crash the whole server. The request itself still gets an SSE error event.
+process.on('unhandledRejection', (err) => {
+  console.error('[unhandledRejection]', err?.message ?? err);
+});
+
 const app = express();
 const port = process.env.PORT || 8088;
 app.use(express.json());

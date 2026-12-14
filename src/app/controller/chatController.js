@@ -11,7 +11,10 @@ async function pipeSSE(res, events) {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
   try {
+
+    // console.log(events,'events');
     for await (const event of events) {
+      // console.log(event,'event');
       if (event.type === 'token') res.write(`data: ${JSON.stringify({ token: event.text })}\n\n`);
       if (event.type === 'approval') res.write(`data: ${JSON.stringify({ approval: event.approval })}\n\n`);
     }
@@ -29,8 +32,8 @@ async function pipeSSE(res, events) {
 export const chatController = {
   async getChat(req, res) {
     try {
-      const { message, threadId } = req.body;
-      const messages = await chatService.generateResponse(message, threadId);
+      const { message, threadId, userId } = req.body;
+      const messages = await chatService.generateResponse(message, threadId, userId);
       res.status(200).json(messages);
     } catch (error) {
       console.log(error);
@@ -38,19 +41,30 @@ export const chatController = {
     }
   },
 
-  // POST /api/chat  { message, threadId }
+  // POST /api/chat  { message, threadId, userId }
+  // threadId = which conversation (short-term memory), userId = who is talking (long-term memory)
   async streamChat(req, res) {
-    const { message, threadId = 'default' } = req.body;
-    await pipeSSE(res, chatService.streamResponse(message, threadId));
+    const { message, threadId = 'default', userId = 'default-user' } = req.body;
+    await pipeSSE(res, chatService.streamResponse(message, threadId, userId));
   },
 
-  // POST /api/chat/resume  { threadId, action: "approve" | "reject" }
+  // POST /api/chat/resume  { threadId, action: "approve" | "reject", userId }
   async resumeChat(req, res) {
-    const { threadId, action } = req.body;
+    const { threadId, action, userId = 'default-user' } = req.body;
     if (!threadId || !['approve', 'reject'].includes(action)) {
       return res.status(400).json({ error: 'Send { threadId, action: "approve" | "reject" }' });
     }
-    await pipeSSE(res, chatService.resumeResponse(threadId, action));
+    await pipeSSE(res, chatService.resumeResponse(threadId, action, userId));
+  },
+
+  // GET /api/chat/memories/:userId → what the bot remembers about this user
+  async getMemories(req, res) {
+    try {
+      res.json({ memories: await chatService.getMemories(req.params.userId) });
+    } catch (error) {
+      console.log(error);
+      res.status(500).json({ error: 'Failed to read memories' });
+    }
   },
 
   // GET /api/chat/pending/:threadId → { approval: {...} | null }
